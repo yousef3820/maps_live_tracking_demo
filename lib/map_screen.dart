@@ -1,9 +1,10 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:maps_live_tracking_demo/core/constants.dart';
+import 'package:maps_live_tracking_demo/feature/map/model/ambulance.dart';
 import 'package:maps_live_tracking_demo/feature/map/providers/map_provider.dart';
+import 'package:maps_live_tracking_demo/feature/map/widgets/dispatch_card.dart';
 import 'package:maps_live_tracking_demo/feature/map/widgets/place_search_bar.dart';
-import 'package:maps_live_tracking_demo/feature/map/widgets/route_info_card.dart';
 import 'package:material_ui/material_ui.dart';
 
 class MapScreen extends ConsumerStatefulWidget {
@@ -71,19 +72,17 @@ class _MapCanvas extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (markers, polylines) = ref.watch(
-      mapProvider.select((s) => (s.markers, s.polylines)),
+    final (markers, polylines, trafficEnabled) = ref.watch(
+      mapProvider.select((s) => (s.markers, s.polylines, s.trafficEnabled)),
     );
     final notifier = ref.read(mapProvider.notifier);
 
     void onLocationPicked(LatLng latLng) {
-      debugPrint('MapScreen tap/longPress at: $latLng');
       FocusScope.of(context).unfocus();
       notifier.selectDestinationAt(latLng);
     }
 
     void onPoiPicked(PointOfInterestId poi) {
-      debugPrint('MapScreen POI tap: ${poi.value}');
       FocusScope.of(context).unfocus();
       notifier.selectDestinationByPlaceId(poi.value);
     }
@@ -93,6 +92,7 @@ class _MapCanvas extends ConsumerWidget {
       initialCameraPosition: _initial,
       markers: markers,
       polylines: polylines,
+      trafficEnabled: trafficEnabled,
       myLocationEnabled: true,
       style: AppConstants.mapStyle,
       myLocationButtonEnabled: false,
@@ -127,41 +127,78 @@ class _BottomControls extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (routeInfo, remainingDistance, remainingDuration, isDriving) = ref
-        .watch(
-          mapProvider.select(
-            (s) => (
-              s.routeInfo,
-              s.remainingDistance,
-              s.remainingDuration,
-              s.isDriving,
-            ),
-          ),
-        );
+    final (
+      ambulances,
+      routeOptions,
+      assignedAmbulance,
+      dispatchStatus,
+      routeInfo,
+      remainingDistance,
+      remainingDuration,
+      isDriving,
+      destination,
+      trafficEnabled,
+    ) = ref.watch(
+      mapProvider.select(
+        (s) => (
+          s.ambulances,
+          s.routeOptions,
+          s.assignedAmbulance,
+          s.dispatchStatus,
+          s.routeInfo,
+          s.remainingDistance,
+          s.remainingDuration,
+          s.isDriving,
+          s.destination,
+          s.trafficEnabled,
+        ),
+      ),
+    );
     final notifier = ref.read(mapProvider.notifier);
+    final availableCount = ambulances
+        .where((a) => a.status == AmbulanceStatus.available)
+        .length;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         FloatingActionButton.small(
+          heroTag: 'traffic_toggle',
+          onPressed: notifier.toggleTraffic,
+          tooltip: trafficEnabled ? 'Hide live traffic' : 'Show live traffic',
+          backgroundColor: trafficEnabled
+              ? const Color(0xFF1A73E8)
+              : Colors.white,
+          foregroundColor: trafficEnabled ? Colors.white : Colors.black54,
+          child: const Icon(Icons.traffic),
+        ),
+        const SizedBox(height: 8),
+        FloatingActionButton.small(
+          heroTag: 'my_location',
           onPressed: notifier.fetchCurrentLocation,
+          tooltip: 'My location',
           backgroundColor: Colors.white,
           foregroundColor: const Color(0xFF1A73E8),
           child: const Icon(Icons.my_location),
         ),
-        if (routeInfo != null) ...[
-          const SizedBox(height: 12),
-          RouteInfoCard(
-            routeInfo: routeInfo,
-            remainingDistance: remainingDistance,
-            remainingDuration: remainingDuration,
-            isDriving: isDriving,
-            onStartDrive: notifier.startDrive,
-            onStopDrive: notifier.stopDrive,
-            onClear: notifier.clearRoute,
-          ),
-        ],
+        const SizedBox(height: 12),
+        DispatchCard(
+          availableCount: availableCount,
+          hasCustomPickup: destination != null,
+          dispatchStatus: dispatchStatus,
+          routeOptions: routeOptions,
+          assignedAmbulance: assignedAmbulance,
+          routeInfo: routeInfo,
+          remainingDistance: remainingDistance,
+          remainingDuration: remainingDuration,
+          isDriving: isDriving,
+          onRequestAmbulance: notifier.requestNearestAmbulance,
+          onSelectOption: notifier.selectAmbulanceOption,
+          onStartDrive: notifier.startDrive,
+          onStopDrive: notifier.stopDrive,
+          onCancel: notifier.cancelDispatch,
+        ),
       ],
     );
   }

@@ -117,7 +117,7 @@ class _PlaceSearchBarState extends ConsumerState<PlaceSearchBar> {
             onChanged: _onQueryChanged,
             textInputAction: TextInputAction.search,
             decoration: InputDecoration(
-              hintText: 'Search destination...',
+              hintText: 'Search pickup location...',
               prefixIcon: const Icon(Icons.search),
               suffixIcon: _isSearching
                   ? const Padding(

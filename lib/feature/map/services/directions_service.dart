@@ -9,11 +9,13 @@ class RouteInfo {
   final List<LatLng> polylinePoints;
   final String distance;
   final String duration;
+  final int? durationSeconds;
 
   const RouteInfo({
     required this.distance,
     required this.duration,
     required this.polylinePoints,
+    this.durationSeconds,
   });
 }
 
@@ -34,6 +36,7 @@ class DirectionsService {
         'origin': '${origin.latitude},${origin.longitude}',
         'destination': '${destination.latitude},${destination.longitude}',
         'mode': 'driving',
+        'departure_time': 'now',
         'alternatives': 'false',
         'key': apiKey,
       },
@@ -64,12 +67,21 @@ class DirectionsService {
       final allPoints = _decodeLegPolylines(legs);
       final firstLeg = legs.first as Map<String, dynamic>;
       final distanceMap = firstLeg['distance'] as Map<String, dynamic>?;
+      final durationInTrafficMap =
+          firstLeg['duration_in_traffic'] as Map<String, dynamic>?;
       final durationMap = firstLeg['duration'] as Map<String, dynamic>?;
+      final durationSeconds =
+          (durationInTrafficMap?['value'] as num?)?.toInt() ??
+          (durationMap?['value'] as num?)?.toInt();
 
       return RouteInfo(
         distance: (distanceMap?['text'] as String?) ?? '',
-        duration: (durationMap?['text'] as String?) ?? '',
+        duration:
+            (durationInTrafficMap?['text'] as String?) ??
+            (durationMap?['text'] as String?) ??
+            '',
         polylinePoints: allPoints,
+        durationSeconds: durationSeconds,
       );
     } catch (e) {
       debugPrint('Directions error: $e');
@@ -88,10 +100,14 @@ class DirectionsService {
         final encoded = polyline?['points'] as String?;
         if (encoded == null || encoded.isEmpty) continue;
 
-        final points = PolylinePoints.decodePolyline(
-          encoded,
-        ).map((p) => LatLng(p.latitude, p.longitude));
-        allPoints.addAll(points);
+        for (final p in PolylinePoints.decodePolyline(encoded)) {
+          final point = LatLng(p.latitude, p.longitude);
+          if (allPoints.isEmpty ||
+              (point.latitude - allPoints.last.latitude).abs() > 1e-5 ||
+              (point.longitude - allPoints.last.longitude).abs() > 1e-5) {
+            allPoints.add(point);
+          }
+        }
       }
     }
     return allPoints;
