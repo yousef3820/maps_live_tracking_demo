@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_polyline_points/flutter_polyline_points.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 import 'package:http/http.dart' as http;
 
 class RouteInfo {
@@ -28,7 +28,16 @@ class DirectionsService {
   DirectionsService({required this.apiKey, http.Client? client})
     : _client = client ?? http.Client();
 
-  Future<RouteInfo?> getRoute(LatLng origin, LatLng destination) async {
+  Future<RouteInfo?> getRoute(
+    LatLng origin,
+    LatLng destination, {
+    String language = 'en',
+  }) async {
+    if (apiKey.isEmpty) {
+      debugPrint('Directions skipped: MAPS_API_KEY is empty.');
+      return null;
+    }
+
     final url = Uri.https(
       'maps.googleapis.com',
       '/maps/api/directions/json',
@@ -38,6 +47,7 @@ class DirectionsService {
         'mode': 'driving',
         'departure_time': 'now',
         'alternatives': 'false',
+        'language': language,
         'key': apiKey,
       },
     );
@@ -50,8 +60,12 @@ class DirectionsService {
       }
 
       final data = json.decode(response.body) as Map<String, dynamic>;
-      if (data['status'] != 'OK') {
-        debugPrint('Directions error: ${data['status']}');
+      final status = data['status'];
+      if (status != 'OK') {
+        final msg = data['error_message'];
+        debugPrint(
+          'Directions error: $status${msg != null ? ' ($msg)' : ''}',
+        );
         return null;
       }
 
@@ -101,7 +115,7 @@ class DirectionsService {
         if (encoded == null || encoded.isEmpty) continue;
 
         for (final p in PolylinePoints.decodePolyline(encoded)) {
-          final point = LatLng(p.latitude, p.longitude);
+          final point = LatLng(latitude: p.latitude, longitude: p.longitude);
           if (allPoints.isEmpty ||
               (point.latitude - allPoints.last.latitude).abs() > 1e-5 ||
               (point.longitude - allPoints.last.longitude).abs() > 1e-5) {

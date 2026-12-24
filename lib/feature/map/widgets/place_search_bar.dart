@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 import 'package:maps_live_tracking_demo/feature/map/model/place_result.dart';
 import 'package:maps_live_tracking_demo/feature/map/providers/map_provider.dart';
 import 'package:material_ui/material_ui.dart';
@@ -104,6 +105,12 @@ class _PlaceSearchBarState extends ConsumerState<PlaceSearchBar> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<LatLng?>(mapProvider.select((s) => s.destination), (prev, next) {
+      if (prev != null && next == null && _controller.text.isNotEmpty) {
+        _clearSearch();
+      }
+    });
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [

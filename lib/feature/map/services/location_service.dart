@@ -1,5 +1,5 @@
 import 'package:geolocator/geolocator.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 
 class LocationService {
   /// emits live postion updates
@@ -9,7 +9,7 @@ class LocationService {
         accuracy: LocationAccuracy.high,
         distanceFilter: 10, //updates every 10 meters move
       ),
-    ).map((p) => LatLng(p.latitude, p.longitude));
+    ).map((p) => LatLng(latitude: p.latitude, longitude: p.longitude));
   }
 
   /// Requests permission and returns current [LatLng].
@@ -27,6 +27,6 @@ class LocationService {
     final position = await Geolocator.getCurrentPosition(
       locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
     );
-    return LatLng(position.latitude, position.longitude);
+    return LatLng(latitude: position.latitude, longitude: position.longitude);
   }
 }

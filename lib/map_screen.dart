@@ -1,5 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 import 'package:maps_live_tracking_demo/core/constants.dart';
 import 'package:maps_live_tracking_demo/feature/map/model/ambulance.dart';
 import 'package:maps_live_tracking_demo/feature/map/providers/map_provider.dart';
@@ -33,30 +33,186 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
     });
 
-    return const Scaffold(
+    final (navigationActive, viewRole) = ref.watch(
+      mapProvider.select((s) => (s.navigationActive, s.viewRole)),
+    );
+    final showDriverUi =
+        navigationActive && viewRole == DispatchViewRole.driver;
+
+    return Scaffold(
       resizeToAvoidBottomInset: false,
-      body: Stack(
+      body: Column(
         children: [
-          _MapCanvas(),
-          Positioned(
-            top: 8,
-            left: 16,
-            right: 16,
+          navigationActive
+              ? const _NavigationRoleBar()
+              : const SizedBox.shrink(),
+          Expanded(
             child: SafeArea(
-              bottom: false,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [PlaceSearchBar(), _LoadingBar()],
+              top: false,
+              bottom: showDriverUi,
+              child: Stack(
+                children: [
+                  const _MapCanvas(),
+                  Positioned(
+                    top: 8,
+                    left: 16,
+                    right: 16,
+                    child: SafeArea(
+                      top: !navigationActive,
+                      bottom: false,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!navigationActive) const PlaceSearchBar(),
+                          const _LoadingBar(),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (!showDriverUi)
+                    const Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: 24,
+                      child: SafeArea(top: false, child: _BottomControls()),
+                    ),
+                ],
               ),
             ),
           ),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 24,
-            child: SafeArea(top: false, child: _BottomControls()),
-          ),
         ],
+      ),
+    );
+  }
+}
+
+class _NavigationRoleBar extends ConsumerWidget {
+  const _NavigationRoleBar();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (viewRole, isDriving, dispatchStatus) = ref.watch(
+      mapProvider.select((s) => (s.viewRole, s.isDriving, s.dispatchStatus)),
+    );
+    final notifier = ref.read(mapProvider.notifier);
+    final isArrived = dispatchStatus == DispatchStatus.arrived;
+
+    return Material(
+      color: const Color(0xFF111827),
+      elevation: 2,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _RoleChip(
+                        icon: Icons.person_pin_circle_outlined,
+                        label: 'Patient',
+                        selected: viewRole == DispatchViewRole.patient,
+                        onTap: () =>
+                            notifier.setViewRole(DispatchViewRole.patient),
+                      ),
+                      _RoleChip(
+                        icon: Icons.local_shipping_outlined,
+                        label: 'Driver',
+                        selected: viewRole == DispatchViewRole.driver,
+                        onTap: () =>
+                            notifier.setViewRole(DispatchViewRole.driver),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (!isArrived) ...[
+                const SizedBox(width: 8),
+                IconButton(
+                  onPressed:
+                      isDriving ? notifier.stopDrive : notifier.startDrive,
+                  tooltip: isDriving ? 'Pause' : 'Resume',
+                  style: IconButton.styleFrom(
+                    backgroundColor: isDriving
+                        ? Colors.orange.shade700
+                        : const Color(0xFF1A73E8),
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: Icon(
+                    isDriving ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  onPressed: notifier.cancelDispatch,
+                  tooltip: 'Cancel dispatch',
+                  style: IconButton.styleFrom(
+                    backgroundColor: const Color(0xFFD32F2F),
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RoleChip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _RoleChip({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          decoration: BoxDecoration(
+            color: selected ? Colors.white : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? const Color(0xFF111827) : Colors.white70,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: selected ? const Color(0xFF111827) : Colors.white70,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -66,40 +222,53 @@ class _MapCanvas extends ConsumerWidget {
   const _MapCanvas();
 
   static const _initial = CameraPosition(
-    target: LatLng(27.23, 84.45),
+    target: LatLng(latitude: 27.23, longitude: 84.45),
     zoom: AppConstants.defaultZoom,
   );
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (markers, polylines, trafficEnabled) = ref.watch(
-      mapProvider.select((s) => (s.markers, s.polylines, s.trafficEnabled)),
-    );
     final notifier = ref.read(mapProvider.notifier);
 
-    void onLocationPicked(LatLng latLng) {
+    void onLocationPicked(LatLng latLng, {bool isLongPress = false}) {
+      final mapState = ref.read(mapProvider);
+      if (mapState.navigationActive) return;
+      if (!isLongPress && mapState.dispatchStatus == DispatchStatus.selecting) {
+        return;
+      }
       FocusScope.of(context).unfocus();
       notifier.selectDestinationAt(latLng);
     }
 
-    void onPoiPicked(PointOfInterestId poi) {
+    void onPoiPicked(PointOfInterest poi) {
+      final mapState = ref.read(mapProvider);
+      if (mapState.navigationActive ||
+          mapState.dispatchStatus == DispatchStatus.selecting) {
+        return;
+      }
       FocusScope.of(context).unfocus();
-      notifier.selectDestinationByPlaceId(poi.value);
+      if (poi.placeID.isNotEmpty) {
+        notifier.selectDestinationByPlaceId(
+          poi.placeID,
+          label: poi.name.isNotEmpty ? poi.name : 'Selected place',
+        );
+      } else {
+        notifier.selectDestinationAt(
+          poi.latLng,
+          label: poi.name.isNotEmpty ? poi.name : 'Selected place',
+        );
+      }
     }
 
-    return GoogleMap(
-      mapType: MapType.normal,
+    return GoogleMapsNavigationView(
       initialCameraPosition: _initial,
-      markers: markers,
-      polylines: polylines,
-      trafficEnabled: trafficEnabled,
-      myLocationEnabled: true,
-      style: AppConstants.mapStyle,
-      myLocationButtonEnabled: false,
-      onMapCreated: notifier.setController,
-      onTap: onLocationPicked,
-      onLongPress: onLocationPicked,
-      onPointOfInterestTap: onPoiPicked,
+      initialNavigationUIEnabledPreference:
+          NavigationUIEnabledPreference.disabled,
+      onViewCreated: notifier.setController,
+      onMapClicked: onLocationPicked,
+      onMapLongClicked: (latLng) => onLocationPicked(latLng, isLongPress: true),
+      onPoiClicked: onPoiPicked,
+      onMarkerClicked: notifier.onMarkerClicked,
     );
   }
 }
@@ -136,6 +305,7 @@ class _BottomControls extends ConsumerWidget {
       remainingDistance,
       remainingDuration,
       isDriving,
+      navigationActive,
       destination,
       trafficEnabled,
     ) = ref.watch(
@@ -149,6 +319,7 @@ class _BottomControls extends ConsumerWidget {
           s.remainingDistance,
           s.remainingDuration,
           s.isDriving,
+          s.navigationActive,
           s.destination,
           s.trafficEnabled,
         ),
@@ -176,11 +347,13 @@ class _BottomControls extends ConsumerWidget {
         const SizedBox(height: 8),
         FloatingActionButton.small(
           heroTag: 'my_location',
-          onPressed: notifier.fetchCurrentLocation,
-          tooltip: 'My location',
+          onPressed: notifier.recenterActiveView,
+          tooltip: navigationActive ? 'Recenter on route' : 'My location',
           backgroundColor: Colors.white,
           foregroundColor: const Color(0xFF1A73E8),
-          child: const Icon(Icons.my_location),
+          child: Icon(
+            navigationActive ? Icons.center_focus_strong : Icons.my_location,
+          ),
         ),
         const SizedBox(height: 12),
         DispatchCard(

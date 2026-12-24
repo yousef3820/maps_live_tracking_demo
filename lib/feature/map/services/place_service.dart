@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 import 'package:http/http.dart' as http;
 import 'package:maps_live_tracking_demo/feature/map/model/place_result.dart';
 
@@ -19,13 +19,18 @@ class PlacesService {
     String? sessionToken,
     LatLng? locationBias,
     int radiusMeters = 50000,
+    String language = 'en',
   }) async {
     if (input.trim().isEmpty) return [];
+    if (apiKey.isEmpty) {
+      debugPrint('Autocomplete skipped: MAPS_API_KEY is empty.');
+      return [];
+    }
 
     final queryParams = <String, String>{
       'input': input,
       'key': apiKey,
-      'language': 'en',
+      'language': language,
       if (sessionToken != null && sessionToken.isNotEmpty)
         'sessiontoken': sessionToken,
       if (locationBias != null) ...{
@@ -57,12 +62,21 @@ class PlacesService {
     }).toList();
   }
 
-  Future<LatLng?> getLatLng(String placeId, {String? sessionToken}) async {
+  Future<LatLng?> getLatLng(
+    String placeId, {
+    String? sessionToken,
+    String language = 'en',
+  }) async {
     if (placeId.trim().isEmpty) return null;
+    if (apiKey.isEmpty) {
+      debugPrint('Place details skipped: MAPS_API_KEY is empty.');
+      return null;
+    }
 
     final queryParams = <String, String>{
       'place_id': placeId,
       'fields': 'geometry',
+      'language': language,
       'key': apiKey,
       if (sessionToken != null && sessionToken.isNotEmpty)
         'sessiontoken': sessionToken,
@@ -84,7 +98,7 @@ class PlacesService {
     final lng = loc?['lng'] as num?;
     if (lat == null || lng == null) return null;
 
-    return LatLng(lat.toDouble(), lng.toDouble());
+    return LatLng(latitude: lat.toDouble(), longitude: lng.toDouble());
   }
 
   Future<Map<String, dynamic>?> _getOkResponse(
@@ -93,9 +107,19 @@ class PlacesService {
   ) async {
     try {
       final response = await _client.get(url).timeout(_requestTimeout);
-      if (response.statusCode != 200) return null;
+      if (response.statusCode != 200) {
+        debugPrint('$errorLabel HTTP error: ${response.statusCode}');
+        return null;
+      }
       final data = json.decode(response.body) as Map<String, dynamic>;
-      if (data['status'] == 'OK') return data;
+      final status = data['status'];
+      if (status == 'OK') return data;
+      if (status != 'ZERO_RESULTS') {
+        final msg = data['error_message'];
+        debugPrint(
+          '$errorLabel status: $status${msg != null ? ' ($msg)' : ''}',
+        );
+      }
     } catch (e) {
       debugPrint('$errorLabel error: $e');
     }

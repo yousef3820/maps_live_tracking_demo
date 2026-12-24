@@ -1,17 +1,18 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:google_navigation_flutter/google_navigation_flutter.dart';
 import 'package:http/http.dart' as http;
 import 'package:maps_live_tracking_demo/core/constants.dart';
 import 'package:maps_live_tracking_demo/feature/map/model/ambulance.dart';
 import 'package:maps_live_tracking_demo/feature/map/model/place_result.dart';
 import 'package:maps_live_tracking_demo/feature/map/services/directions_service.dart';
 import 'package:maps_live_tracking_demo/feature/map/services/location_service.dart';
+import 'package:maps_live_tracking_demo/feature/map/services/navigation_session_service.dart';
 import 'package:maps_live_tracking_demo/feature/map/services/place_service.dart';
+import 'package:maps_live_tracking_demo/feature/map/utils/map_marker_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
 class MapState {
@@ -21,12 +22,12 @@ class MapState {
   final List<AmbulanceRouteOption> routeOptions;
   final Ambulance? assignedAmbulance;
   final DispatchStatus dispatchStatus;
-  final Set<Marker> markers;
-  final Set<Polyline> polylines;
   final RouteInfo? routeInfo;
   final bool trafficEnabled;
   final bool isLoading;
   final bool isDriving;
+  final bool navigationActive;
+  final DispatchViewRole viewRole;
   final String? error;
   final String remainingDistance;
   final String remainingDuration;
@@ -38,12 +39,12 @@ class MapState {
     this.routeOptions = const [],
     this.assignedAmbulance,
     this.dispatchStatus = DispatchStatus.idle,
-    this.markers = const {},
-    this.polylines = const {},
     this.routeInfo,
     this.trafficEnabled = true,
     this.isLoading = false,
     this.isDriving = false,
+    this.navigationActive = false,
+    this.viewRole = DispatchViewRole.patient,
     this.error,
     this.remainingDistance = '',
     this.remainingDuration = '',
@@ -56,13 +57,14 @@ class MapState {
     List<AmbulanceRouteOption>? routeOptions,
     Ambulance? assignedAmbulance,
     DispatchStatus? dispatchStatus,
-    Set<Marker>? markers,
-    Set<Polyline>? polylines,
     RouteInfo? routeInfo,
     bool? trafficEnabled,
     bool? isLoading,
     bool? isDriving,
+    bool? navigationActive,
+    DispatchViewRole? viewRole,
     String? error,
+    bool clearError = false,
     bool clearDestination = false,
     bool clearAssignedAmbulance = false,
     bool clearRouteInfo = false,
@@ -77,49 +79,98 @@ class MapState {
         ? null
         : (assignedAmbulance ?? this.assignedAmbulance),
     dispatchStatus: dispatchStatus ?? this.dispatchStatus,
-    markers: markers ?? this.markers,
-    polylines: polylines ?? this.polylines,
     routeInfo: clearRouteInfo ? null : (routeInfo ?? this.routeInfo),
     trafficEnabled: trafficEnabled ?? this.trafficEnabled,
     isLoading: isLoading ?? this.isLoading,
     isDriving: isDriving ?? this.isDriving,
-    error: error,
+    navigationActive: navigationActive ?? this.navigationActive,
+    viewRole: viewRole ?? this.viewRole,
+    error: clearError ? null : (error ?? this.error),
     remainingDistance: remainingDistance ?? this.remainingDistance,
     remainingDuration: remainingDuration ?? this.remainingDuration,
   );
 }
 
 class MapNotifier extends Notifier<MapState> {
-  static const Duration _routeAnimationDuration = Duration(seconds: 30);
-  static const int _tickMs = 100;
-  static const int _cameraFollowEveryTicks = 5;
-  static const int _polylineUpdateEveryTicks = 3;
-  static final RegExp _nonNumericRegex = RegExp(r'[^0-9.]');
   static final RegExp _hourRegex = RegExp(r'(\d+)\s*hour');
   static final RegExp _minRegex = RegExp(r'(\d+)\s*min');
 
-  GoogleMapController? _mapController;
-  Timer? _animationTimer;
+  GoogleNavigationViewController? _mapController;
+  StreamSubscription<RemainingTimeOrDistanceChangedEvent>? _remainingSub;
+  StreamSubscription<OnArrivalEvent>? _arrivalSub;
+  StreamSubscription<RoadSnappedLocationUpdatedEvent>? _locationSub;
   List<Ambulance> _initialAmbulances = const [];
-  final Map<AmbulanceStatus, BitmapDescriptor> _ambulanceIconCache = {};
-  final Map<(int, String), BitmapDescriptor> _markerIconCache = {};
+  List<LatLng> _activeRoutePoints = const [];
+  LatLng? _lastAmbulancePos;
+  double _lastAmbulanceHeading = 0;
+  DateTime? _dispatchStartedAt;
+  double _dispatchStartDistance = 0;
+  bool _syncingPatientFrame = false;
+  String _pickupLabel = 'Pickup location';
+
+  final MapMarkerIcons _icons = MapMarkerIcons();
+  final NavigationSessionService _navService = NavigationSessionService();
+  final Map<String, MarkerOptions> _markerOptions = {};
+  final Map<String, Marker> _nativeMarkers = {};
+  final Map<String, PolylineOptions> _polylineOptions = {};
+  final Map<String, String> _nativeMarkerToId = {};
 
   PlacesService get _placeService => ref.read(placeServiceProvider);
   LocationService get _locationService => ref.read(locationServiceProvider);
-  DirectionsService get _directionsService => ref.read(directionsServiceProvider);
+  DirectionsService get _directionsService =>
+      ref.read(directionsServiceProvider);
 
   @override
   MapState build() {
-    ref.onDispose(() => _animationTimer?.cancel());
+    ref.onDispose(_disposeNavigation);
     return const MapState();
   }
 
-  void setController(GoogleMapController controller) {
+  Future<void> setController(GoogleNavigationViewController controller) async {
     _mapController = controller;
+    await _enableMyLocationIfPermitted(controller);
+    await controller.settings.setMyLocationButtonEnabled(false);
+    await controller.settings.setTrafficEnabled(state.trafficEnabled);
+    if (AppConstants.mapStyle != null) {
+      await controller.setMapStyle(AppConstants.mapStyle);
+    }
+    if (state.navigationActive) {
+      await _applyViewRole(state.viewRole);
+      return;
+    }
+    await controller.setNavigationUIEnabled(false);
+    await _syncMarkers();
+    await _syncPolylines();
+    final initialTarget = state.destination ?? state.currentLocation;
+    if (initialTarget != null) {
+      _animateTo(initialTarget);
+    }
+  }
+
+  Future<void> _enableMyLocationIfPermitted(
+    GoogleNavigationViewController controller,
+  ) async {
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.whileInUse ||
+          permission == LocationPermission.always) {
+        await controller.setMyLocationEnabled(true);
+      }
+    } catch (e) {
+      debugPrint('setMyLocationEnabled skipped: $e');
+    }
+  }
+
+  void _disposeNavigation() {
+    _remainingSub?.cancel();
+    _arrivalSub?.cancel();
+    _locationSub?.cancel();
+    _navService.dispose();
+    unawaited(_icons.clearCache());
   }
 
   Future<void> fetchCurrentLocation() async {
-    state = state.copyWith(isLoading: true, error: null);
+    state = state.copyWith(isLoading: true, clearError: true);
     try {
       final latLng = await _locationService.getCurrentLocation();
       if (!ref.mounted) return;
@@ -127,29 +178,33 @@ class MapNotifier extends Notifier<MapState> {
         state = state.copyWith(isLoading: false, error: 'Location unavailable');
         return;
       }
+      if (_mapController != null) {
+        await _enableMyLocationIfPermitted(_mapController!);
+      }
 
-      final currentMarker = await _buildMarker(
-        id: 'current',
+      final currentMarker = await _buildMarkerOptions(
         position: latLng,
         color: Colors.blue,
         label: 'You',
       );
       if (!ref.mounted) return;
 
+      _markerOptions['current'] = currentMarker;
+
       var ambulances = state.ambulances;
-      var markers = _markersWith(currentMarker);
       if (ambulances.isEmpty) {
         ambulances = _seedAmbulances(latLng);
         _initialAmbulances = ambulances;
-        markers = await _mergeAmbulanceMarkers(markers, ambulances);
+        await _setAmbulanceMarkers(ambulances);
         if (!ref.mounted) return;
+      } else {
+        await _syncMarkers();
       }
 
       state = state.copyWith(
         currentLocation: latLng,
         ambulances: ambulances,
         isLoading: false,
-        markers: markers,
       );
 
       _animateTo(latLng);
@@ -160,6 +215,23 @@ class MapNotifier extends Notifier<MapState> {
         isLoading: false,
         error: 'Could not get current location',
       );
+    }
+  }
+
+  /// Recenters the Patient map on the active route/unit, or fetches location when idle.
+  Future<void> recenterActiveView() async {
+    if (!state.navigationActive) {
+      await fetchCurrentLocation();
+      return;
+    }
+    if (_activeRoutePoints.isNotEmpty) {
+      _fitCameraToRoute(_activeRoutePoints);
+      return;
+    }
+    final target =
+        _lastAmbulancePos ?? state.destination ?? state.currentLocation;
+    if (target != null) {
+      _animateTo(target);
     }
   }
 
@@ -178,7 +250,7 @@ class MapNotifier extends Notifier<MapState> {
     String label = 'Selected pickup',
     String? sessionToken,
   }) async {
-    state = state.copyWith(isLoading: true, error: null);
+    state = state.copyWith(isLoading: true, clearError: true);
     try {
       final latLng = await _placeService.getLatLng(
         placeId,
@@ -210,12 +282,16 @@ class MapNotifier extends Notifier<MapState> {
     String label = 'Pickup location',
   }) async {
     debugPrint('selectDestinationAt: $latLng ($label)');
-    _animationTimer?.cancel();
+    _pickupLabel = label;
+    await _stopNavigationSession();
+    _polylineOptions.clear();
+    await _syncPolylines();
+
     state = state.copyWith(
       isLoading: true,
       isDriving: false,
-      error: null,
-      polylines: const {},
+      navigationActive: false,
+      clearError: true,
       routeOptions: const [],
       clearRouteInfo: true,
       clearAssignedAmbulance: true,
@@ -225,27 +301,23 @@ class MapNotifier extends Notifier<MapState> {
     );
 
     try {
-      final pickupMarker = await _buildMarker(
-        id: 'destination',
+      final pickupMarker = await _buildMarkerOptions(
         position: latLng,
         color: Colors.red,
         label: label,
       );
       if (!ref.mounted) return;
 
+      _markerOptions['destination'] = pickupMarker;
       final resetAmbulances = _initialAmbulances.isNotEmpty
           ? _initialAmbulances
           : state.ambulances;
-      final markers = await _mergeAmbulanceMarkers(
-        _markersWith(pickupMarker),
-        resetAmbulances,
-      );
+      await _setAmbulanceMarkers(resetAmbulances);
       if (!ref.mounted) return;
 
       state = state.copyWith(
         destination: latLng,
         ambulances: resetAmbulances,
-        markers: markers,
         isLoading: false,
       );
 
@@ -260,16 +332,18 @@ class MapNotifier extends Notifier<MapState> {
     }
   }
 
-  void toggleTraffic() {
-    state = state.copyWith(trafficEnabled: !state.trafficEnabled);
+  Future<void> toggleTraffic() async {
+    final next = !state.trafficEnabled;
+    state = state.copyWith(trafficEnabled: next);
+    await _mapController?.settings.setTrafficEnabled(next);
   }
 
   /// Finds the top 3 nearest available ambulances with live traffic ETAs for user selection.
   Future<void> requestNearestAmbulance() async {
-    _animationTimer?.cancel();
+    await _stopNavigationSession();
 
     var pickup = state.destination ?? state.currentLocation;
-    if (pickup == null) {
+    if (pickup == null || state.ambulances.isEmpty) {
       await fetchCurrentLocation();
       if (!ref.mounted) return;
       pickup = state.destination ?? state.currentLocation;
@@ -300,7 +374,7 @@ class MapNotifier extends Notifier<MapState> {
       isLoading: true,
       isDriving: false,
       routeOptions: const [],
-      error: null,
+      clearError: true,
       remainingDistance: '',
       remainingDuration: '',
     );
@@ -325,7 +399,9 @@ class MapNotifier extends Notifier<MapState> {
     // Stage 2: fetch live traffic-aware routes in parallel for top 3 closest units.
     final candidates = available.take(3).toList();
     final routes = await Future.wait(
-      candidates.map((unit) => _directionsService.getRoute(unit.position, pickup!)),
+      candidates.map(
+        (unit) => _directionsService.getRoute(unit.position, pickup!),
+      ),
     );
     if (!ref.mounted) return;
 
@@ -388,25 +464,17 @@ class MapNotifier extends Notifier<MapState> {
     final selectedUnit = option.ambulance.copyWith(
       status: AmbulanceStatus.dispatched,
     );
-    final markers = await _mergeAmbulanceMarkers(
-      state.markers,
-      previewAmbulances,
-      selectableIds: optionIds,
-    );
+    await _setAmbulanceMarkers(previewAmbulances);
     if (!ref.mounted) return;
 
-    final passedPolyline = _buildRoutePolyline(
-      id: 'route_passed',
-      points: option.routeInfo.polylinePoints,
-      color: const Color(0xFF9CA3AF),
-      zIndex: 0,
-    );
-    final activePolyline = _buildRoutePolyline(
-      id: 'route',
-      points: option.routeInfo.polylinePoints,
-      color: const Color(0xFFD32F2F),
-      zIndex: 1,
-    );
+    _polylineOptions
+      ..clear()
+      ..['route'] = _buildRoutePolyline(
+        points: option.routeInfo.polylinePoints,
+        color: const Color(0xFFD32F2F),
+        zIndex: 1,
+      );
+    await _syncPolylines();
 
     state = state.copyWith(
       ambulances: previewAmbulances,
@@ -414,8 +482,6 @@ class MapNotifier extends Notifier<MapState> {
       assignedAmbulance: selectedUnit,
       dispatchStatus: DispatchStatus.selecting,
       routeInfo: option.routeInfo,
-      polylines: {passedPolyline, activePolyline},
-      markers: markers,
       isLoading: false,
       isDriving: false,
     );
@@ -424,44 +490,117 @@ class MapNotifier extends Notifier<MapState> {
   }
 
   Future<void> startDrive() async {
+    if (state.navigationActive && !state.isDriving) {
+      await _navService.resumeSimulation();
+      state = state.copyWith(isDriving: true, clearError: true);
+      return;
+    }
+
     final unit = state.assignedAmbulance;
-    final points = state.routeInfo?.polylinePoints;
-    if (unit == null || points == null || points.length < 2) return;
+    final target = state.destination ?? state.currentLocation;
+    if (unit == null || target == null) return;
 
-    final dispatchedUnit = unit.copyWith(status: AmbulanceStatus.dispatched);
-    final icon = await _buildAmbulanceIcon(dispatchedUnit.status);
-    if (!ref.mounted) return;
+    state = state.copyWith(isLoading: true, clearError: true);
 
-    final activePoints = state.routeInfo?.polylinePoints;
-    if (activePoints == null || activePoints.length < 2) return;
+    try {
+      final location =
+          state.currentLocation ?? await _locationService.getCurrentLocation();
+      if (!ref.mounted) return;
+      if (location == null) {
+        state = state.copyWith(
+          isLoading: false,
+          error: 'Location permission is required to start navigation',
+        );
+        return;
+      }
 
-    final updatedAmbulances = state.ambulances
-        .map((a) => a.id == dispatchedUnit.id ? dispatchedUnit : a)
-        .toList();
-    final markers = await _mergeAmbulanceMarkers(
-      state.markers,
-      updatedAmbulances,
-    );
-    if (!ref.mounted) return;
+      final ready = await _navService.ensureInitialized();
+      if (!ref.mounted) return;
+      if (!ready) {
+        state = state.copyWith(
+          isLoading: false,
+          error:
+              'Accept navigation terms and grant location permission to start',
+        );
+        return;
+      }
 
-    state = state.copyWith(
-      ambulances: updatedAmbulances,
-      assignedAmbulance: dispatchedUnit,
-      routeOptions: const [],
-      markers: markers,
-      isDriving: true,
-      dispatchStatus: DispatchStatus.enRoute,
-    );
-    _animateAmbulanceAlongRoute(dispatchedUnit, activePoints, icon);
+      // Clear preview polyline before initializing the new navigation route.
+      _polylineOptions.clear();
+      await _syncPolylines();
+
+      final routeReady = await _navService.prepareRouteFromAmbulance(
+        unit,
+        target,
+        targetLabel: _pickupLabel,
+      );
+      if (!ref.mounted) return;
+      if (!routeReady) {
+        await _stopNavigationSession();
+        state = state.copyWith(
+          isLoading: false,
+          error: 'Could not start the route from the ambulance. Try again.',
+        );
+        return;
+      }
+
+      final dispatchedUnit = unit.copyWith(status: AmbulanceStatus.dispatched);
+      final updatedAmbulances = state.ambulances
+          .map((a) => a.id == dispatchedUnit.id ? dispatchedUnit : a)
+          .toList();
+
+      final navPoints = await _navService.getActiveRoutePoints();
+      _activeRoutePoints = navPoints.isNotEmpty
+          ? navPoints
+          : (state.routeInfo?.polylinePoints ?? const []);
+      _lastAmbulancePos = dispatchedUnit.position;
+      _lastAmbulanceHeading = dispatchedUnit.heading;
+      _dispatchStartedAt = DateTime.now();
+      _dispatchStartDistance = Geolocator.distanceBetween(
+        dispatchedUnit.position.latitude,
+        dispatchedUnit.position.longitude,
+        target.latitude,
+        target.longitude,
+      );
+
+      state = state.copyWith(
+        ambulances: updatedAmbulances,
+        assignedAmbulance: dispatchedUnit,
+        routeOptions: const [],
+        isLoading: false,
+        isDriving: true,
+        navigationActive: true,
+        viewRole: DispatchViewRole.driver,
+        dispatchStatus: DispatchStatus.enRoute,
+      );
+
+      await _attachNavigationListeners();
+      await _navService.startGuidanceAndSimulation();
+
+      if (!ref.mounted) return;
+      await _applyViewRole(DispatchViewRole.driver);
+    } catch (e) {
+      debugPrint('startDrive error: $e');
+      await _stopNavigationSession();
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        isLoading: false,
+        isDriving: false,
+        navigationActive: false,
+        error: 'Navigation failed: $e',
+      );
+    }
   }
 
-  void stopDrive() {
-    _animationTimer?.cancel();
+  Future<void> stopDrive() async {
+    if (state.navigationActive) {
+      await _navService.pauseSimulation();
+    }
     state = state.copyWith(isDriving: false);
   }
 
   Future<void> cancelDispatch() async {
-    _animationTimer?.cancel();
+    await _stopNavigationSession();
     final resetAmbulances = _initialAmbulances.isNotEmpty
         ? _initialAmbulances
         : state.ambulances
@@ -472,20 +611,23 @@ class MapNotifier extends Notifier<MapState> {
               )
               .toList();
 
-    final baseMarkers = _markersWithout(const {'destination'});
-    final markers = await _mergeAmbulanceMarkers(baseMarkers, resetAmbulances);
+    _markerOptions.remove('destination');
+    _polylineOptions.clear();
+    await _syncPolylines();
+    await _setAmbulanceMarkers(resetAmbulances);
     if (!ref.mounted) return;
 
     state = state.copyWith(
+      clearError: true,
       clearDestination: true,
       clearAssignedAmbulance: true,
       clearRouteInfo: true,
       routeOptions: const [],
       dispatchStatus: DispatchStatus.idle,
-      polylines: const {},
       ambulances: resetAmbulances,
-      markers: markers,
       isDriving: false,
+      navigationActive: false,
+      viewRole: DispatchViewRole.patient,
       remainingDistance: '',
       remainingDuration: '',
     );
@@ -493,16 +635,294 @@ class MapNotifier extends Notifier<MapState> {
     if (state.currentLocation != null) {
       _animateTo(state.currentLocation!);
     }
+    if (_mapController != null) {
+      await _enableMyLocationIfPermitted(_mapController!);
+    }
+  }
+
+  Future<void> setViewRole(DispatchViewRole role) async {
+    if (state.viewRole == role) return;
+    state = state.copyWith(viewRole: role);
+    if (!state.navigationActive) return;
+    await _applyViewRole(role);
+  }
+
+  Future<void> _applyViewRole(DispatchViewRole role) async {
+    final unit = state.assignedAmbulance;
+    if (role == DispatchViewRole.driver) {
+      _polylineOptions.clear();
+      await _syncPolylines();
+      await _setAmbulanceMarkers(
+        state.ambulances,
+        hiddenIds: {if (unit != null) unit.id},
+      );
+      if (_mapController != null) {
+        await _enableMyLocationIfPermitted(_mapController!);
+      }
+      await _mapController?.setNavigationUIEnabled(true);
+      await _mapController?.setNavigationHeaderEnabled(true);
+      await _mapController?.setNavigationFooterEnabled(true);
+      await _navService.setAudioEnabled(true);
+      await _mapController?.followMyLocation(CameraPerspective.tilted);
+      return;
+    }
+
+    await _mapController?.setMyLocationEnabled(false);
+    await _mapController?.setNavigationUIEnabled(false);
+    await _navService.setAudioEnabled(false);
+    await _setAmbulanceMarkers(state.ambulances);
+    if (unit != null) {
+      await _updatePatientVisuals(
+        _lastAmbulancePos ?? unit.position,
+        _lastAmbulanceHeading,
+      );
+    }
+    if (_activeRoutePoints.isNotEmpty) {
+      _fitCameraToRoute(_activeRoutePoints);
+    }
+  }
+
+  void onMarkerClicked(String markerId) {
+    final logicalId = _nativeMarkerToId[markerId];
+    if (logicalId == null) return;
+    if (state.dispatchStatus == DispatchStatus.selecting &&
+        state.routeOptions.any((o) => o.ambulance.id == logicalId)) {
+      selectAmbulanceOption(logicalId);
+    }
+  }
+
+  Future<void> _attachNavigationListeners() async {
+    await _remainingSub?.cancel();
+    await _arrivalSub?.cancel();
+    await _locationSub?.cancel();
+
+    _remainingSub =
+        GoogleMapsNavigator.setOnRemainingTimeOrDistanceChangedListener(
+          (event) {
+            if (!ref.mounted) return;
+            state = state.copyWith(
+              remainingDistance: _formatMeters(event.remainingDistance),
+              remainingDuration: _formatSeconds(event.remainingTime),
+            );
+          },
+          remainingTimeThresholdSeconds: 5,
+          remainingDistanceThresholdMeters: 25,
+        );
+
+    _locationSub =
+        await GoogleMapsNavigator.setRoadSnappedLocationUpdatedListener((
+          event,
+        ) {
+          if (!ref.mounted || !state.navigationActive || !state.isDriving) {
+            return;
+          }
+          final nextPos = event.location;
+          final prevPos = _lastAmbulancePos;
+          if (prevPos != null) {
+            final jumpMeters = Geolocator.distanceBetween(
+              prevPos.latitude,
+              prevPos.longitude,
+              nextPos.latitude,
+              nextPos.longitude,
+            );
+            // A simulated ambulance never legitimately jumps 300 m between updates,
+            // so this is a real GPS fix leaking in. Ignore it.
+            if (jumpMeters > 300) {
+              debugPrint(
+                'Ignored non-simulated location jump: ${jumpMeters.round()} m',
+              );
+              return;
+            }
+            if ((nextPos.latitude - prevPos.latitude).abs() > 1e-5 ||
+                (nextPos.longitude - prevPos.longitude).abs() > 1e-5) {
+              _lastAmbulanceHeading = _bearing(prevPos, nextPos);
+            }
+          }
+          _lastAmbulancePos = nextPos;
+
+          final unit = state.assignedAmbulance;
+          if (unit != null) {
+            final movedUnit = unit.copyWith(
+              position: nextPos,
+              heading: _lastAmbulanceHeading,
+            );
+            final updatedAmbulances = state.ambulances
+                .map((a) => a.id == movedUnit.id ? movedUnit : a)
+                .toList();
+            state = state.copyWith(
+              assignedAmbulance: movedUnit,
+              ambulances: updatedAmbulances,
+            );
+          }
+
+          if (state.viewRole == DispatchViewRole.patient &&
+              !_syncingPatientFrame) {
+            unawaited(_updatePatientVisuals(nextPos, _lastAmbulanceHeading));
+          }
+        });
+
+    _arrivalSub = GoogleMapsNavigator.setOnArrivalListener((event) async {
+      if (!ref.mounted || !state.navigationActive || !state.isDriving) return;
+      final withinStartupWindow =
+          _dispatchStartedAt != null &&
+          DateTime.now().difference(_dispatchStartedAt!).inSeconds < 2;
+      if (withinStartupWindow && _dispatchStartDistance > 250) return;
+
+      final target = state.destination ?? state.currentLocation;
+      if (target != null && _lastAmbulancePos != null) {
+        final distToTarget = Geolocator.distanceBetween(
+          _lastAmbulancePos!.latitude,
+          _lastAmbulancePos!.longitude,
+          target.latitude,
+          target.longitude,
+        );
+        if (distToTarget > 200) return;
+      }
+
+      await _navService.stopGuidanceOnArrival();
+      await _mapController?.setNavigationUIEnabled(false);
+      if (!ref.mounted) return;
+
+      final finalPos = _lastAmbulancePos ?? state.destination;
+      state = state.copyWith(
+        isDriving: false,
+        viewRole: DispatchViewRole.patient,
+        dispatchStatus: DispatchStatus.arrived,
+        remainingDistance: '0 m',
+        remainingDuration: 'Arrived',
+      );
+      if (finalPos != null) {
+        await _setAmbulanceMarkers(state.ambulances);
+        await _updatePatientVisuals(finalPos, _lastAmbulanceHeading);
+      }
+    });
+  }
+
+  /// Updates the dispatched ambulance marker in place without clearing all map markers.
+  Future<void> _updatePatientVisuals(LatLng pos, double heading) async {
+    final unit = state.assignedAmbulance;
+    final controller = _mapController;
+    if (unit == null || controller == null) return;
+
+    _syncingPatientFrame = true;
+    try {
+      final movedUnit = unit.copyWith(position: pos, heading: heading);
+      final icon = await _icons.getAmbulanceIcon(movedUnit.status);
+      final options = _ambulanceMarkerOptions(movedUnit, icon);
+      _markerOptions[movedUnit.id] = options;
+
+      final existingNative = _nativeMarkers[movedUnit.id];
+      if (existingNative != null) {
+        final updated = await controller.updateMarkers([
+          existingNative.copyWith(options: options),
+        ]);
+        final native = updated.firstOrNull;
+        if (native != null) {
+          _nativeMarkers[movedUnit.id] = native;
+          _nativeMarkerToId[native.markerId] = movedUnit.id;
+        }
+      } else {
+        await _syncMarkers();
+      }
+
+      // NavigationView renders its own route line during active guidance; keep custom polylines clear.
+      if (_polylineOptions.isNotEmpty) {
+        _polylineOptions.clear();
+        await _syncPolylines();
+      }
+    } finally {
+      _syncingPatientFrame = false;
+    }
+  }
+
+  double _bearing(LatLng from, LatLng to) {
+    final lat1 = from.latitude * math.pi / 180;
+    final lat2 = to.latitude * math.pi / 180;
+    final dLng = (to.longitude - from.longitude) * math.pi / 180;
+    final y = math.sin(dLng) * math.cos(lat2);
+    final x =
+        math.cos(lat1) * math.sin(lat2) -
+        math.sin(lat1) * math.cos(lat2) * math.cos(dLng);
+    return (math.atan2(y, x) * 180 / math.pi + 360) % 360;
+  }
+
+  Future<void> _stopNavigationSession() async {
+    await _remainingSub?.cancel();
+    await _arrivalSub?.cancel();
+    await _locationSub?.cancel();
+    _remainingSub = null;
+    _arrivalSub = null;
+    _locationSub = null;
+    _activeRoutePoints = const [];
+    _lastAmbulancePos = null;
+    _dispatchStartedAt = null;
+    _dispatchStartDistance = 0;
+    try {
+      await _mapController?.setNavigationUIEnabled(false);
+    } catch (_) {}
+    await _navService.stopAndCleanup(restoreLocation: state.currentLocation);
+  }
+
+  String _formatMeters(double meters) {
+    if (meters < 1000) return '${meters.round()} m';
+    return '${(meters / 1000).toStringAsFixed(1)} km';
+  }
+
+  String _formatSeconds(double seconds) {
+    final minutes = (seconds / 60).ceil();
+    if (minutes < 1) return '< 1 min';
+    if (minutes < 60) return '$minutes min';
+    return '${(minutes / 60).toStringAsFixed(1)} hr';
   }
 
   List<Ambulance> _seedAmbulances(LatLng origin) {
     // Realistic offsets (~0.6 km to ~2.8 km) around the user's position.
     const specs = [
-      ('amb_101', 'Ambulance #101', 'ICU Unit', 0.0065, 0.0055, 35.0, AmbulanceStatus.available),
-      ('amb_102', 'Ambulance #102', 'Basic Life Support', -0.0080, 0.0070, 140.0, AmbulanceStatus.available),
-      ('amb_103', 'Ambulance #103', 'Rapid Response', 0.0110, -0.0095, 225.0, AmbulanceStatus.available),
-      ('amb_104', 'Ambulance #104', 'ICU Unit', -0.0145, -0.0110, 310.0, AmbulanceStatus.available),
-      ('amb_105', 'Ambulance #105', 'Basic Life Support', 0.0040, -0.0140, 80.0, AmbulanceStatus.busy),
+      (
+        'amb_101',
+        'Ambulance #101',
+        'ICU Unit',
+        0.0065,
+        0.0055,
+        35.0,
+        AmbulanceStatus.available,
+      ),
+      (
+        'amb_102',
+        'Ambulance #102',
+        'Basic Life Support',
+        -0.0080,
+        0.0070,
+        140.0,
+        AmbulanceStatus.available,
+      ),
+      (
+        'amb_103',
+        'Ambulance #103',
+        'Rapid Response',
+        0.0110,
+        -0.0095,
+        225.0,
+        AmbulanceStatus.available,
+      ),
+      (
+        'amb_104',
+        'Ambulance #104',
+        'ICU Unit',
+        -0.0145,
+        -0.0110,
+        310.0,
+        AmbulanceStatus.available,
+      ),
+      (
+        'amb_105',
+        'Ambulance #105',
+        'Basic Life Support',
+        0.0040,
+        -0.0140,
+        80.0,
+        AmbulanceStatus.busy,
+      ),
     ];
 
     return specs
@@ -511,7 +931,10 @@ class MapNotifier extends Notifier<MapState> {
             id: s.$1,
             unitName: s.$2,
             vehicleType: s.$3,
-            position: LatLng(origin.latitude + s.$4, origin.longitude + s.$5),
+            position: LatLng(
+              latitude: origin.latitude + s.$4,
+              longitude: origin.longitude + s.$5,
+            ),
             heading: s.$6,
             status: s.$7,
           ),
@@ -519,49 +942,62 @@ class MapNotifier extends Notifier<MapState> {
         .toList();
   }
 
-  Future<Set<Marker>> _mergeAmbulanceMarkers(
-    Set<Marker> existing,
+  Future<void> _setAmbulanceMarkers(
     List<Ambulance> ambulances, {
-    Set<String> selectableIds = const {},
+    Set<String> hiddenIds = const {},
   }) async {
-    final cleaned = existing
-        .where((m) => !m.markerId.value.startsWith('amb_'))
-        .toSet();
-
+    _markerOptions.removeWhere((id, _) => id.startsWith('amb_'));
     for (final unit in ambulances) {
-      final icon = await _buildAmbulanceIcon(unit.status);
-      cleaned.add(
-        _ambulanceMarker(
-          unit,
-          icon,
-          onTap: selectableIds.contains(unit.id)
-              ? () => selectAmbulanceOption(unit.id)
-              : null,
-        ),
-      );
+      if (hiddenIds.contains(unit.id)) continue;
+      final icon = await _icons.getAmbulanceIcon(unit.status);
+      _markerOptions[unit.id] = _ambulanceMarkerOptions(unit, icon);
     }
-    return cleaned;
+    await _syncMarkers();
   }
 
-  Marker _ambulanceMarker(
-    Ambulance unit,
-    BitmapDescriptor icon, {
-    VoidCallback? onTap,
-  }) {
+  Future<void> _syncMarkers() async {
+    final controller = _mapController;
+    if (controller == null) return;
+    await controller.clearMarkers();
+    _nativeMarkers.clear();
+    _nativeMarkerToId.clear();
+    if (_markerOptions.isEmpty) return;
+
+    final entries = _markerOptions.entries.toList();
+    final added = await controller.addMarkers(
+      entries.map((e) => e.value).toList(),
+    );
+    for (int i = 0; i < added.length && i < entries.length; i++) {
+      final native = added[i];
+      if (native != null) {
+        final logicalId = entries[i].key;
+        _nativeMarkers[logicalId] = native;
+        _nativeMarkerToId[native.markerId] = logicalId;
+      }
+    }
+  }
+
+  Future<void> _syncPolylines() async {
+    final controller = _mapController;
+    if (controller == null) return;
+    await controller.clearPolylines();
+    if (_polylineOptions.isEmpty) return;
+    await controller.addPolylines(_polylineOptions.values.toList());
+  }
+
+  MarkerOptions _ambulanceMarkerOptions(Ambulance unit, ImageDescriptor icon) {
     final statusLabel = switch (unit.status) {
       AmbulanceStatus.available => 'Available',
       AmbulanceStatus.busy => 'On another call',
       AmbulanceStatus.dispatched => 'Selected / Dispatched',
     };
-    return Marker(
-      markerId: MarkerId(unit.id),
+    return MarkerOptions(
       position: unit.position,
       rotation: unit.heading,
-      anchor: const Offset(0.5, 0.5),
+      anchor: const MarkerAnchor(u: 0.5, v: 0.5),
       flat: true,
       icon: icon,
-      zIndexInt: unit.status == AmbulanceStatus.dispatched ? 3 : 2,
-      onTap: onTap,
+      zIndex: unit.status == AmbulanceStatus.dispatched ? 3.0 : 2.0,
       infoWindow: InfoWindow(
         title: '${unit.unitName} (${unit.vehicleType})',
         snippet: statusLabel,
@@ -569,31 +1005,19 @@ class MapNotifier extends Notifier<MapState> {
     );
   }
 
-  Polyline _buildRoutePolyline({
-    required String id,
+  PolylineOptions _buildRoutePolyline({
     required List<LatLng> points,
     required Color color,
-    int zIndex = 1,
+    double zIndex = 1.0,
   }) {
-    return Polyline(
-      polylineId: PolylineId(id),
+    return PolylineOptions(
       points: points,
-      color: color,
-      width: 5,
+      strokeColor: color,
+      strokeWidth: 5.0,
       zIndex: zIndex,
-      startCap: Cap.roundCap,
-      endCap: Cap.roundCap,
-      jointType: JointType.round,
+      strokeJointType: StrokeJointType.round,
     );
   }
-
-  Set<Marker> _markersWith(Marker marker) => {
-    ...state.markers.where((m) => m.markerId != marker.markerId),
-    marker,
-  };
-
-  Set<Marker> _markersWithout(Set<String> ids) =>
-      state.markers.where((m) => !ids.contains(m.markerId.value)).toSet();
 
   void _fitCameraToRoute(List<LatLng> points) {
     if (points.isEmpty) return;
@@ -612,184 +1036,12 @@ class MapNotifier extends Notifier<MapState> {
     _mapController?.animateCamera(
       CameraUpdate.newLatLngBounds(
         LatLngBounds(
-          southwest: LatLng(minLat, minLng),
-          northeast: LatLng(maxLat, maxLng),
+          southwest: LatLng(latitude: minLat, longitude: minLng),
+          northeast: LatLng(latitude: maxLat, longitude: maxLng),
         ),
-        AppConstants.routeZoomPadding,
+        padding: AppConstants.routeZoomPadding,
       ),
     );
-  }
-
-  void _animateAmbulanceAlongRoute(
-    Ambulance unit,
-    List<LatLng> points,
-    BitmapDescriptor ambulanceIcon,
-  ) {
-    _animationTimer?.cancel();
-    if (points.length < 2) return;
-
-    double totalLength = 0;
-    for (int i = 0; i < points.length - 1; i++) {
-      totalLength += _distanceBetweenPoints(points[i], points[i + 1]);
-    }
-    if (totalLength <= 0) {
-      state = state.copyWith(
-        isDriving: false,
-        dispatchStatus: DispatchStatus.arrived,
-      );
-      return;
-    }
-
-    final progress = <double>[0];
-    double accumulated = 0;
-    for (int i = 1; i < points.length; i++) {
-      accumulated += _distanceBetweenPoints(points[i - 1], points[i]);
-      progress.add(accumulated / totalLength);
-    }
-
-    final totalMs = _routeAnimationDuration.inMilliseconds;
-    final totalDistanceKm = _parseDistance(state.routeInfo?.distance);
-    final totalDurationMin = _parseDuration(state.routeInfo?.duration);
-    final passedPolyline = _buildRoutePolyline(
-      id: 'route_passed',
-      points: points,
-      color: const Color(0xFF9CA3AF),
-      zIndex: 0,
-    );
-
-    int elapsed = 0;
-    int segIndex = 0;
-    int tickCount = 0;
-    double currentHeading = _bearing(points.first, points[1]);
-    String lastDistance = '';
-    String lastDuration = '';
-
-    // Center smoothly on the ambulance once when dispatch starts; avoid rotating camera per tick.
-    _mapController?.animateCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(target: points.first, zoom: 15.5),
-      ),
-    );
-
-    _animationTimer = Timer.periodic(const Duration(milliseconds: _tickMs), (
-      timer,
-    ) {
-      if (!ref.mounted) {
-        timer.cancel();
-        return;
-      }
-
-      elapsed += _tickMs;
-      tickCount++;
-      if (elapsed >= totalMs) {
-        timer.cancel();
-        final finalHeading = _bearing(points[points.length - 2], points.last);
-        final arrivedUnit = unit.copyWith(
-          position: points.last,
-          heading: finalHeading,
-        );
-        final finalMarker = _ambulanceMarker(arrivedUnit, ambulanceIcon);
-        state = state.copyWith(
-          assignedAmbulance: arrivedUnit,
-          ambulances: state.ambulances
-              .map((a) => a.id == arrivedUnit.id ? arrivedUnit : a)
-              .toList(),
-          isDriving: false,
-          dispatchStatus: DispatchStatus.arrived,
-          remainingDistance: '0 m',
-          remainingDuration: 'Arrived',
-          polylines: {passedPolyline},
-          markers: _markersWith(finalMarker),
-        );
-        _mapController?.animateCamera(CameraUpdate.newLatLng(points.last));
-        return;
-      }
-
-      final t = elapsed / totalMs;
-      while (segIndex < progress.length - 2 && t > progress[segIndex + 1]) {
-        segIndex++;
-      }
-
-      final segStart = progress[segIndex];
-      final segEnd = progress[segIndex + 1];
-      final segT = segEnd > segStart
-          ? (t - segStart) / (segEnd - segStart)
-          : 0.0;
-
-      final from = points[segIndex];
-      final to = points[segIndex + 1];
-      final pos = LatLng(
-        from.latitude + (to.latitude - from.latitude) * segT,
-        from.longitude + (to.longitude - from.longitude) * segT,
-      );
-
-      // Look slightly ahead near segment end so turns rotate smoothly into the next street.
-      final lookAhead = (segT > 0.65 && segIndex + 2 < points.length)
-          ? points[segIndex + 2]
-          : to;
-      if ((lookAhead.latitude - pos.latitude).abs() > 1e-6 ||
-          (lookAhead.longitude - pos.longitude).abs() > 1e-6) {
-        final targetHeading = _bearing(pos, lookAhead);
-        currentHeading = _lerpAngle(currentHeading, targetHeading, 0.35);
-      }
-
-      final remaining = 1.0 - t;
-      final remainingDist = totalDistanceKm * remaining;
-      final remainingDur = totalDurationMin * remaining;
-
-      final nextDistance = remainingDist < 1
-          ? '${(remainingDist * 1000).toStringAsFixed(0)} m'
-          : '${remainingDist.toStringAsFixed(1)} km';
-      final nextDuration = remainingDur > 60
-          ? '${(remainingDur / 60).toStringAsFixed(1)} hr'
-          : '${remainingDur.toStringAsFixed(0)} min';
-
-      final metricsChanged =
-          nextDistance != lastDistance || nextDuration != lastDuration;
-      if (metricsChanged) {
-        lastDistance = nextDistance;
-        lastDuration = nextDuration;
-      }
-
-      Set<Polyline>? updatedPolylines;
-      if (tickCount % _polylineUpdateEveryTicks == 0) {
-        final remainingPoints = <LatLng>[pos, ...points.sublist(segIndex + 1)];
-        updatedPolylines = {
-          passedPolyline,
-          _buildRoutePolyline(
-            id: 'route',
-            points: remainingPoints,
-            color: const Color(0xFFD32F2F),
-            zIndex: 1,
-          ),
-        };
-      }
-
-      final movedUnit = unit.copyWith(position: pos, heading: currentHeading);
-      final movingMarker = _ambulanceMarker(movedUnit, ambulanceIcon);
-      state = state.copyWith(
-        assignedAmbulance: movedUnit,
-        markers: _markersWith(movingMarker),
-        polylines: updatedPolylines,
-        remainingDistance: metricsChanged ? nextDistance : null,
-        remainingDuration: metricsChanged ? nextDuration : null,
-      );
-
-      if (tickCount % _cameraFollowEveryTicks == 0) {
-        _mapController?.animateCamera(CameraUpdate.newLatLng(pos));
-      }
-    });
-  }
-
-  double _lerpAngle(double from, double to, double t) {
-    final diff = ((to - from + 540) % 360) - 180;
-    return (from + diff * t + 360) % 360;
-  }
-
-  double _parseDistance(String? text) {
-    if (text == null || text.isEmpty) return 0;
-    final value = double.tryParse(text.replaceAll(_nonNumericRegex, '')) ?? 0;
-    return text.contains('m') && !text.contains('km') ? value / 1000 : value;
   }
 
   double _parseDuration(String? text) {
@@ -802,25 +1054,6 @@ class MapNotifier extends Notifier<MapState> {
     return total;
   }
 
-  double _bearing(LatLng from, LatLng to) {
-    final lat1 = from.latitude * math.pi / 180;
-    final lat2 = to.latitude * math.pi / 180;
-    final dlng = (to.longitude - from.longitude) * math.pi / 180;
-
-    final y = math.sin(dlng) * math.cos(lat2);
-    final x =
-        math.cos(lat1) * math.sin(lat2) -
-        math.sin(lat1) * math.cos(lat2) * math.cos(dlng);
-
-    return (math.atan2(y, x) * 180 / math.pi + 360) % 360;
-  }
-
-  double _distanceBetweenPoints(LatLng a, LatLng b) {
-    final dlat = a.latitude - b.latitude;
-    final dLng = a.longitude - b.longitude;
-    return math.sqrt(dlat * dlat + dLng * dLng);
-  }
-
   void _animateTo(LatLng target) {
     _mapController?.animateCamera(
       CameraUpdate.newCameraPosition(
@@ -829,179 +1062,23 @@ class MapNotifier extends Notifier<MapState> {
     );
   }
 
-  Future<Marker> _buildMarker({
-    required String id,
+  Future<MarkerOptions> _buildMarkerOptions({
     required LatLng position,
     required Color color,
     required String label,
   }) async {
-    BitmapDescriptor icon;
+    ImageDescriptor? icon;
     try {
-      icon =
-          await _createMarkerBitmap(color: color, label: label) ??
-          BitmapDescriptor.defaultMarkerWithHue(HSLColor.fromColor(color).hue);
+      icon = await _icons.createCircleMarkerIcon(color: color, label: label);
     } catch (e) {
-      debugPrint('_createMarkerBitmap error: $e');
-      icon = BitmapDescriptor.defaultMarkerWithHue(
-        HSLColor.fromColor(color).hue,
-      );
+      debugPrint('createCircleMarkerIcon error: $e');
     }
-    return Marker(
-      markerId: MarkerId(id),
+    return MarkerOptions(
       position: position,
-      anchor: const Offset(0.5, 0.5),
-      icon: icon,
+      anchor: const MarkerAnchor(u: 0.5, v: 0.5),
+      icon: icon ?? ImageDescriptor.defaultImage,
       infoWindow: InfoWindow(title: label),
     );
-  }
-
-  Future<BitmapDescriptor?> _createMarkerBitmap({
-    required Color color,
-    required String label,
-  }) async {
-    final glyph = label.isNotEmpty ? label[0].toUpperCase() : '•';
-    final cacheKey = (color.toARGB32(), glyph);
-    final cached = _markerIconCache[cacheKey];
-    if (cached != null) return cached;
-
-    const size = 56.0;
-    const strokeWidth = 5.0;
-
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    const center = Offset(size / 2, size / 2);
-
-    canvas.drawCircle(
-      center,
-      size / 2 - strokeWidth / 2,
-      Paint()..color = color,
-    );
-    canvas.drawCircle(
-      center,
-      size / 2 - strokeWidth / 2,
-      Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokeWidth,
-    );
-
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: glyph,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 26,
-          fontWeight: FontWeight.bold,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-
-    textPainter.paint(
-      canvas,
-      Offset(
-        size / 2 - textPainter.width / 2,
-        size / 2 - textPainter.height / 2,
-      ),
-    );
-
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(size.toInt(), size.toInt());
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    picture.dispose();
-
-    if (bytes == null) return null;
-
-    final descriptor = BitmapDescriptor.bytes(
-      bytes.buffer.asUint8List(),
-      width: 26,
-      height: 26,
-    );
-    _markerIconCache[cacheKey] = descriptor;
-    return descriptor;
-  }
-
-  /// Renders and caches a top-down ambulance icon styled by [status].
-  Future<BitmapDescriptor> _buildAmbulanceIcon(AmbulanceStatus status) async {
-    final cached = _ambulanceIconCache[status];
-    if (cached != null) return cached;
-
-    final dpr = ui.PlatformDispatcher.instance.views.isNotEmpty
-        ? ui.PlatformDispatcher.instance.views.first.devicePixelRatio
-        : 2.0;
-    const logicalSize = 32.0;
-    const baseSize = 96.0;
-    final pixelSize = (logicalSize * dpr).round().clamp(48, 128);
-
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    canvas.scale(pixelSize / baseSize);
-
-    final isBusy = status == AmbulanceStatus.busy;
-    final isDispatched = status == AmbulanceStatus.dispatched;
-
-    final shadowPaint = Paint()
-      ..color = Colors.black38
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4);
-    final tirePaint = Paint()..color = const Color(0xFF1F2937);
-    final bodyPaint = Paint()
-      ..color = isBusy ? const Color(0xFFE5E7EB) : Colors.white;
-    final borderPaint = Paint()
-      ..color = isDispatched
-          ? const Color(0xFFD32F2F)
-          : (isBusy ? const Color(0xFF9CA3AF) : const Color(0xFFDC2626))
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = isDispatched ? 3.5 : 2.5;
-    final glassPaint = Paint()..color = const Color(0xFF1E293B);
-    final crossPaint = Paint()
-      ..color = isBusy ? const Color(0xFF9CA3AF) : const Color(0xFFD32F2F);
-    final lightRedPaint = Paint()
-      ..color = isBusy ? const Color(0xFF9CA3AF) : const Color(0xFFEF4444);
-    final lightBluePaint = Paint()
-      ..color = isBusy ? const Color(0xFF9CA3AF) : const Color(0xFF2563EB);
-    final headlightPaint = Paint()..color = const Color(0xFFFFF9C4);
-
-    final layers = [
-      (const Rect.fromLTWH(28, 12, 44, 76), 12.0, shadowPaint),
-      (const Rect.fromLTWH(22, 22, 8, 16), 3.0, tirePaint),
-      (const Rect.fromLTWH(66, 22, 8, 16), 3.0, tirePaint),
-      (const Rect.fromLTWH(22, 58, 8, 16), 3.0, tirePaint),
-      (const Rect.fromLTWH(66, 58, 8, 16), 3.0, tirePaint),
-      (const Rect.fromLTWH(26, 10, 44, 76), 12.0, bodyPaint),
-      (const Rect.fromLTWH(26, 10, 44, 76), 12.0, borderPaint),
-      // Windshield (front = top)
-      (const Rect.fromLTWH(31, 20, 34, 15), 5.0, glassPaint),
-      // Emergency lightbar
-      (const Rect.fromLTWH(34, 38, 14, 5), 2.0, lightRedPaint),
-      (const Rect.fromLTWH(48, 38, 14, 5), 2.0, lightBluePaint),
-      // Red cross on roof
-      (const Rect.fromLTWH(45, 50, 6, 20), 1.5, crossPaint),
-      (const Rect.fromLTWH(38, 57, 20, 6), 1.5, crossPaint),
-      // Headlights
-      (const Rect.fromLTWH(31, 12, 9, 4), 2.0, headlightPaint),
-      (const Rect.fromLTWH(56, 12, 9, 4), 2.0, headlightPaint),
-    ];
-
-    for (final (rect, radius, paint) in layers) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, Radius.circular(radius)),
-        paint,
-      );
-    }
-
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(pixelSize, pixelSize);
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    picture.dispose();
-
-    final descriptor = BitmapDescriptor.bytes(
-      bytes!.buffer.asUint8List(),
-      imagePixelRatio: pixelSize / logicalSize,
-    );
-    _ambulanceIconCache[status] = descriptor;
-    return descriptor;
   }
 }
 
